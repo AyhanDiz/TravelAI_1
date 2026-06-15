@@ -17,6 +17,14 @@ from app.models.preference_source import PreferenceSource
 from app.models.travel_request import TravelRequest
 from app.orchestrator import build_travel_plan
 from app.rag.user_memory import load_user_profile
+from app.tools.gmail_tool import (
+    GmailIntegrationError,
+    build_gmail_preference_source,
+    get_gmail_account_email,
+    gmail_credentials_path,
+    gmail_is_configured,
+    save_gmail_credentials_file,
+)
 from app.tools.openai_runtime import MissingLocalAIError, MissingOpenAIKeyError, ai_provider
 
 
@@ -92,6 +100,122 @@ def _show_items(items: list[str], empty_text: str = "Keine Daten erkannt.") -> N
         return
     for item in cleaned:
         st.write(f"- {item}")
+
+
+def _show_gmail_import_controls(user_id: str) -> None:
+    st.markdown("**Gmail Newsletter**")
+    st.caption("Laedt Newsletter-Signale direkt aus Gmail in das Preference Learning.")
+    configured = gmail_is_configured()
+    if not configured:
+        st.warning(f"Gmail OAuth-Datei fehlt: {gmail_credentials_path()}")
+        credentials_upload = st.file_uploader(
+            "Google OAuth Client JSON hochladen",
+            type=["json"],
+            accept_multiple_files=False,
+            key="gmail_credentials_upload",
+        )
+        if credentials_upload and st.button("OAuth-Datei speichern", use_container_width=True):
+            try:
+                saved_path = save_gmail_credentials_file(credentials_upload.getvalue())
+            except GmailIntegrationError as exc:
+                st.error(str(exc))
+            else:
+                st.success(f"OAuth-Datei gespeichert: {saved_path}")
+                st.rerun()
+    else:
+        st.success("Gmail OAuth-Datei gefunden.")
+
+    col_1, col_2, col_3 = st.columns([1, 1, 1])
+    max_messages = col_1.number_input("Max. Mails", min_value=1, max_value=100, value=25, step=5)
+    lookback_days = col_2.number_input("Zeitraum in Tagen", min_value=1, max_value=3650, value=365, step=30)
+    if col_3.button("Gmail verbinden / laden", use_container_width=True, disabled=not configured):
+        try:
+            account_email = get_gmail_account_email(user_id)
+            sources, messages = build_gmail_preference_source(
+                user_id=user_id,
+                max_messages=int(max_messages),
+                lookback_days=int(lookback_days),
+            )
+        except GmailIntegrationError as exc:
+            st.error(str(exc))
+        except Exception as exc:
+            st.error(f"Gmail-Import fehlgeschlagen: {exc}")
+        else:
+            st.session_state["gmail_account_email"] = account_email
+            st.session_state["gmail_preference_sources"] = sources
+            st.session_state["gmail_newsletter_messages"] = messages
+            if messages:
+                st.success(f"{len(messages)} Gmail-Newsletter fuer Preference Learning geladen.")
+            else:
+                st.warning(
+                    "Keine passenden Gmail-Newsletter im gewaehlten Zeitraum gefunden. "
+                    "Erhoehe den Zeitraum oder pruefe, ob die Mails in Gmail unter Werbung/Promotions, "
+                    "Updates oder Forums liegen."
+                )
+
+    account_email = st.session_state.get("gmail_account_email")
+    if account_email:
+        st.caption(f"Verbundenes Gmail-Konto: {account_email}")
+
+    messages = st.session_state.get("gmail_newsletter_messages", [])
+    if messages:
+        st.dataframe(
+            [
+                {
+                    "sender": message.sender,
+                    "subject": message.subject,
+                    "date": message.date,
+                    "labels": ", ".join(message.labels),
+                    "snippet": message.snippet,
+                }
+                for message in messages
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        if st.button("Gmail-Import aus dieser Sitzung entfernen"):
+            st.session_state.pop("gmail_preference_sources", None)
+            st.session_state.pop("gmail_newsletter_messages", None)
+            st.rerun()
+
+
+def _show_gmail_header_button(user_id: str) -> None:
+    messages = st.session_state.get("gmail_newsletter_messages", [])
+    button_label = f"Gmail ({len(messages)})" if messages else "Gmail verbinden"
+    if hasattr(st, "popover"):
+        with st.popover(button_label, use_container_width=True):
+            _show_gmail_import_controls(user_id)
+    else:
+        with st.expander(button_label, expanded=False):
+            _show_gmail_import_controls(user_id)
+    status_text = f"{len(messages)} Newsletter geladen" if messages else "Newsletter-Import"
+    st.markdown(f'<div class="gmail-action-status">{status_text}</div>', unsafe_allow_html=True)
+
+
+def _inject_header_styles() -> None:
+    st.markdown(
+        """
+        <style>
+            .block-container {
+                padding-top: 1.25rem;
+            }
+
+            .app-header-eyebrow {
+                color: #667085;
+                font-size: 0.86rem;
+                margin-bottom: 0.15rem;
+            }
+
+            .gmail-action-status {
+                color: #667085;
+                font-size: 0.82rem;
+                margin-top: 0.3rem;
+                text-align: right;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _show_request_summary(parsed_request: TravelRequest) -> None:
@@ -203,9 +327,7 @@ def _show_itinerary(itinerary, title: str) -> None:
 
 
 st.set_page_config(page_title="Adaptive AI Travel Agent", page_icon="AI", layout="wide")
-
-st.title("Adaptive AI Travel Agent")
-st.caption(f"AI Provider: {ai_provider()}")
+_inject_header_styles()
 
 with st.sidebar:
     st.header("Nutzerprofil")
@@ -225,6 +347,14 @@ with st.sidebar:
         _show_items(memory.past_destinations)
         with st.expander("Memory JSON", expanded=False):
             st.json(memory.to_dict())
+
+header_left, header_right = st.columns([0.7, 0.3], vertical_alignment="center")
+with header_left:
+    st.markdown('<div class="app-header-eyebrow">Adaptive Reiseplanung mit User Memory</div>', unsafe_allow_html=True)
+    st.title("Adaptive AI Travel Agent")
+    st.caption(f"AI Provider: {ai_provider()}")
+with header_right:
+    _show_gmail_header_button(user_id)
 
 st.subheader("Preference Learning")
 upload_col, rating_col = st.columns(2)
@@ -252,6 +382,7 @@ generate = st.button("Reiseplan erstellen", type="primary")
 if generate:
     try:
         preference_sources = _build_preference_sources(uploaded_files, travel_ratings, feedback)
+        preference_sources.extend(st.session_state.get("gmail_preference_sources", []))
         parsed_request = parse_travel_request(
             request_text,
             TravelRequest(

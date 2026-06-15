@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 import unicodedata
-from pathlib import Path
 
 import requests
 
@@ -31,65 +29,51 @@ FALLBACK_ACTIVITIES = [
     Activity("Urban park viewpoint", "nature", "Relaxed outdoor break with city views.", 0, 1.5, False),
 ]
 
-CACHE_DIR = Path("data/api_cache/geoapify")
+GOOGLE_PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+GOOGLE_PLACES_FIELD_MASK = ",".join(
+    [
+        "places.id",
+        "places.displayName",
+        "places.formattedAddress",
+        "places.googleMapsUri",
+        "places.location",
+        "places.priceLevel",
+        "places.primaryType",
+        "places.rating",
+        "places.types",
+        "places.websiteUri",
+    ]
+)
 
 
 def search_places(destination: str, interests: list[str], limit: int = 12) -> list[Activity]:
     """
-    Search real places via Geoapify (when GEOAPIFY_API_KEY is configured).
-    Falls back to curated local activities without a key.
+    Search real places via Google Places API New Text Search.
+    Falls back to curated local activities without a Google Places key.
     """
-    api_key = os.getenv("GEOAPIFY_API_KEY")
-    if not api_key:
+    google_api_key = _google_places_api_key()
+    if not google_api_key:
         return _filter_fallback(interests, limit)
 
-    lat_lon = _geocode_city(destination, api_key)
-    if not lat_lon:
+    try:
+        google_activities = _search_google_activities(destination, interests, limit, google_api_key)
+    except requests.RequestException:
         return _filter_fallback(interests, limit)
 
-    lat, lon = lat_lon
-    places = _balanced_geoapify_places(
-        destination=destination,
-        lat=lat,
-        lon=lon,
-        interests=interests,
-        limit=limit,
-        api_key=api_key,
-    )
-    activities = [_activity_from_geoapify_place(place) for place in places]
-    activities = [activity for activity in activities if activity.name]
-    activities = _deduplicate_activities(activities)
-    ranked = rank_activities(activities, interests)
-    diversified = diversify_activities(ranked, limit)
-    return diversified or _filter_fallback(interests, limit)
+    return google_activities or _filter_fallback(interests, limit)
 
 
 def search_indoor_places(destination: str, limit: int = 8) -> list[Activity]:
-    api_key = os.getenv("GEOAPIFY_API_KEY")
-    if not api_key:
-        return [activity for activity in FALLBACK_ACTIVITIES if activity.indoor][:limit]
+    google_api_key = _google_places_api_key()
+    fallback = [activity for activity in FALLBACK_ACTIVITIES if activity.indoor][:limit]
+    if not google_api_key:
+        return fallback
 
-    lat_lon = _geocode_city(destination, api_key)
-    if not lat_lon:
-        return [activity for activity in FALLBACK_ACTIVITIES if activity.indoor][:limit]
-
-    lat, lon = lat_lon
-    categories = "tourism.sights,tourism.attraction,commercial.shopping_mall,catering.cafe"
-    places = _cached_geoapify_places(
-        destination=f"{destination}_indoor",
-        lat=lat,
-        lon=lon,
-        categories=categories,
-        limit=max(limit * 3, 20),
-        api_key=api_key,
-    )
-    activities = [_activity_from_geoapify_place(place) for place in places]
-    activities = [activity for activity in activities if activity.name]
-    activities.extend(activity for activity in FALLBACK_ACTIVITIES if activity.indoor)
-    activities = _deduplicate_activities(activities)
-    indoor_activities = [activity for activity in activities if activity.indoor]
-    ranked = rank_activities(indoor_activities or activities, ["culture", "local spots"])
-    return ranked[:limit]
+    try:
+        google_activities = _search_google_indoor_activities(destination, limit, google_api_key)
+    except requests.RequestException:
+        return fallback
+    return google_activities or fallback
 
 
 def _filter_fallback(interests: list[str], limit: int) -> list[Activity]:
@@ -97,182 +81,203 @@ def _filter_fallback(interests: list[str], limit: int) -> list[Activity]:
     return (matches or FALLBACK_ACTIVITIES)[:limit]
 
 
-def _looks_indoor(kinds: str) -> bool:
-    indoor_words = ["museums", "shops", "theatres", "galleries", "cinemas"]
-    return any(word in kinds.lower() for word in indoor_words)
+def _google_places_api_key() -> str | None:
+    return os.getenv("GOOGLE_PLACES_API_KEY") or os.getenv("GOOGLE_MAPS_API_KEY")
 
 
-def _geocode_city(destination: str, api_key: str) -> tuple[float, float] | None:
-    response = requests.get(
-        "https://api.geoapify.com/v1/geocode/search",
-        params={"text": destination, "format": "json", "apiKey": api_key, "limit": 1},
-        timeout=20,
-    )
-    if response.status_code != 200:
-        return None
-    data = response.json()
-    results = data.get("results") or []
-    if not results:
-        return None
-    top = results[0]
-    lat = top.get("lat")
-    lon = top.get("lon")
-    if lat is None or lon is None:
-        return None
-    return float(lat), float(lon)
-
-
-def _geoapify_places(
-    *,
-    lat: float,
-    lon: float,
-    categories: str,
-    radius_m: int = 5000,
-    limit: int = 20,
-    api_key: str,
-) -> list[dict]:
-    response = requests.get(
-        "https://api.geoapify.com/v2/places",
-        params={
-            "categories": categories,
-            "filter": f"circle:{lon},{lat},{radius_m}",
-            "bias": f"proximity:{lon},{lat}",
-            "limit": limit,
-            "apiKey": api_key,
-        },
-        timeout=20,
-    )
-    response.raise_for_status()
-    data = response.json()
-    places: list[dict] = []
-    for feature in data.get("features", []):
-        props = feature.get("properties", {}) or {}
-        coords = feature.get("geometry", {}).get("coordinates", [None, None])
-        places.append(
-            {
-                "name": props.get("name"),
-                "categories": props.get("categories", []),
-                "address": props.get("formatted"),
-                "city": props.get("city"),
-                "country": props.get("country"),
-                "distance_m": props.get("distance"),
-                "lat": coords[1],
-                "lon": coords[0],
-                "opening_hours": props.get("opening_hours"),
-                "website": props.get("website"),
-                "place_id": props.get("place_id"),
-            }
-        )
-    return places
-
-
-def _cached_geoapify_places(
-    *,
+def _search_google_activities(
     destination: str,
-    lat: float,
-    lon: float,
-    categories: str,
+    interests: list[str],
     limit: int,
     api_key: str,
-) -> list[dict]:
-    cache_path = _cache_path(destination=destination, categories=categories, lat=lat, lon=lon, limit=limit)
-    if cache_path.exists():
-        with cache_path.open("r", encoding="utf-8") as file:
-            return json.load(file)
+) -> list[Activity]:
+    places = _balanced_google_places(
+        destination=destination,
+        interests=interests,
+        limit=limit,
+        api_key=api_key,
+    )
+    activities = [_activity_from_google_place(place) for place in places]
+    activities = [activity for activity in activities if activity.name]
+    activities = _deduplicate_activities(activities)
+    ranked = rank_activities(activities, interests)
+    return diversify_activities(ranked, limit)
 
-    places = _geoapify_places(lat=lat, lon=lon, categories=categories, limit=limit, api_key=api_key)
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with cache_path.open("w", encoding="utf-8") as file:
-        json.dump(places, file, ensure_ascii=True, indent=2)
-    return places
+
+def _search_google_indoor_activities(destination: str, limit: int, api_key: str) -> list[Activity]:
+    places: list[dict] = []
+    per_query_limit = max(4, min(10, limit))
+    for query in ["museums galleries indoor attractions", "cafes book stores shopping malls"]:
+        places.extend(
+            _google_places_text_search(
+                destination=destination,
+                query=query,
+                limit=per_query_limit,
+                api_key=api_key,
+            )
+        )
+    activities = [_activity_from_google_place(place) for place in places]
+    activities = [activity for activity in activities if activity.name]
+    activities.extend(activity for activity in FALLBACK_ACTIVITIES if activity.indoor)
+    activities = _deduplicate_activities(activities)
+    indoor_activities = [activity for activity in activities if activity.indoor]
+    ranked = rank_activities(indoor_activities or activities, ["culture", "shopping", "food"])
+    return ranked[:limit]
 
 
-def _balanced_geoapify_places(
+def _balanced_google_places(
     *,
     destination: str,
-    lat: float,
-    lon: float,
     interests: list[str],
     limit: int,
     api_key: str,
 ) -> list[dict]:
-    grouped_categories = _category_groups_for_interests(interests)
-    per_group_limit = max(5, min(12, limit))
+    grouped_queries = _google_queries_for_interests(interests)
+    per_group_limit = max(4, min(10, limit))
     places: list[dict] = []
-    for label, categories in grouped_categories.items():
-        group_places = _cached_geoapify_places(
-            destination=f"{destination}_{label}",
-            lat=lat,
-            lon=lon,
-            categories=categories,
-            limit=per_group_limit,
-            api_key=api_key,
+    for query in grouped_queries.values():
+        places.extend(
+            _google_places_text_search(
+                destination=destination,
+                query=query,
+                limit=per_group_limit,
+                api_key=api_key,
+            )
         )
-        places.extend(group_places)
     return places
 
 
-def _cache_path(*, destination: str, categories: str, lat: float, lon: float, limit: int) -> Path:
-    key = f"{destination}_{round(lat, 3)}_{round(lon, 3)}_{categories}_{limit}".lower()
-    safe_key = re.sub(r"[^a-z0-9]+", "_", key).strip("_")
-    return CACHE_DIR / f"{safe_key}.json"
-
-
-def _categories_for_interests(interests: list[str]) -> str:
-    # Keep categories conservative; invalid category strings cause Geoapify to return 400.
-    categories: set[str] = {"tourism.sights", "tourism.attraction", "catering.restaurant"}
-    normalized = {interest.strip().lower() for interest in interests}
-    if "food" in normalized or "street food" in normalized:
-        categories.update({"catering.fast_food", "catering.cafe", "catering.bar"})
-    # For now, keep culture/history under general tourism categories to avoid invalid strings.
-    if "nightlife" in normalized:
-        categories.update({"catering.bar"})
-    if "nature" in normalized:
-        categories.update({"leisure.park"})
-    return ",".join(sorted(categories))
-
-
-def _category_groups_for_interests(interests: list[str]) -> dict[str, str]:
-    normalized = {interest.strip().lower() for interest in interests}
-    groups = {
-        "culture": "tourism.sights,tourism.attraction",
-        "food": "catering.restaurant,catering.cafe,catering.fast_food,catering.bar",
+def _google_queries_for_interests(interests: list[str]) -> dict[str, str]:
+    query_by_interest = {
+        "anime": "anime manga comic pop culture shops",
+        "culture": "cultural attractions museums galleries",
+        "food": "restaurants cafes street food markets",
+        "gaming": "arcades board game cafes gaming venues",
+        "hidden gems": "hidden gems local attractions",
+        "history": "historic landmarks museums old town",
+        "local": "local favorites hidden gems",
+        "local spots": "local favorites hidden gems",
+        "luxury": "luxury experiences fine dining",
+        "nature": "parks gardens viewpoints nature",
+        "nightlife": "bars nightlife live music",
+        "shopping": "shopping streets boutiques markets",
+        "sport": "sports activities stadiums",
     }
-    if "nature" in normalized:
-        groups["nature"] = "leisure.park"
-    if "nightlife" in normalized:
-        groups["nightlife"] = "catering.bar"
-    if any(value in normalized for value in ["local", "local spots", "hidden gems"]):
-        groups["local_mix"] = "tourism.sights,tourism.attraction,catering.restaurant,catering.cafe"
-    return groups
+    queries: dict[str, str] = {}
+    normalized_interests = [interest.strip().lower() for interest in interests if interest.strip()]
+    for interest in normalized_interests:
+        query = query_by_interest.get(interest, f"{interest} places")
+        label = re.sub(r"[^a-z0-9]+", "_", interest).strip("_") or "custom"
+        queries.setdefault(label, query)
+
+    if not queries:
+        queries["culture"] = query_by_interest["culture"]
+        queries["food"] = query_by_interest["food"]
+    elif len(queries) == 1:
+        queries.setdefault("local_spots", query_by_interest["local spots"])
+    return queries
 
 
-def _activity_from_geoapify_place(place: dict) -> Activity:
-    name = place.get("name") or ""
-    categories = place.get("categories") or []
+def _google_places_text_search(
+    *,
+    destination: str,
+    query: str,
+    limit: int,
+    api_key: str,
+) -> list[dict]:
+    body = {
+        "textQuery": f"{query} in {destination}",
+        "pageSize": max(1, min(limit, 20)),
+    }
+    language_code = os.getenv("GOOGLE_PLACES_LANGUAGE", "de").strip()
+    if language_code:
+        body["languageCode"] = language_code
+
+    response = requests.post(
+        GOOGLE_PLACES_TEXT_SEARCH_URL,
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": GOOGLE_PLACES_FIELD_MASK,
+        },
+        json=body,
+        timeout=20,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data.get("places", []) or []
+
+
+def _activity_from_google_place(place: dict) -> Activity:
+    display_name = place.get("displayName") or {}
+    name = display_name.get("text", "") if isinstance(display_name, dict) else str(display_name)
+    types = place.get("types") or []
+    primary_type = place.get("primaryType")
+    categories = [category for category in [primary_type, *types] if category]
     category = normalize_category(categories)
+    location = place.get("location") or {}
+
     description_parts = []
-    if place.get("address"):
-        description_parts.append(place["address"])
-    if place.get("opening_hours"):
-        description_parts.append(f"Hours: {place['opening_hours']}")
-    description = " | ".join(description_parts)
+    if place.get("formattedAddress"):
+        description_parts.append(place["formattedAddress"])
+    if place.get("rating"):
+        description_parts.append(f"Rating: {place['rating']}")
+    if place.get("googleMapsUri"):
+        description_parts.append(f"Maps: {place['googleMapsUri']}")
+    if place.get("websiteUri"):
+        description_parts.append(f"Website: {place['websiteUri']}")
+
     indoor = any(
         key in str(categories).lower()
-        for key in ["museum", "gallery", "theatre", "cinema", "shopping_mall", "cafe", "restaurant"]
+        for key in [
+            "art_gallery",
+            "bakery",
+            "book_store",
+            "cafe",
+            "cinema",
+            "museum",
+            "movie_theater",
+            "restaurant",
+            "shopping_mall",
+            "store",
+        ]
     )
     return Activity(
         name=name,
         category=category,
-        description=description,
-        cost=estimate_cost(category, categories),
+        description=" | ".join(description_parts),
+        cost=_estimate_google_cost(category, categories, place.get("priceLevel")),
         duration_hours=estimate_duration(category),
         indoor=indoor,
-        latitude=place.get("lat"),
-        longitude=place.get("lon"),
-        distance_m=place.get("distance_m"),
-        source="geoapify",
+        latitude=_float_or_none(location.get("latitude")),
+        longitude=_float_or_none(location.get("longitude")),
+        source="google_places_new",
     )
+
+
+def _estimate_google_cost(category: str, categories: list[str], price_level: str | None) -> float:
+    base_cost = estimate_cost(category, categories)
+    normalized_price = str(price_level or "").upper()
+    if normalized_price == "PRICE_LEVEL_FREE":
+        return 0.0
+    if normalized_price == "PRICE_LEVEL_INEXPENSIVE":
+        return min(base_cost, 15.0)
+    if normalized_price == "PRICE_LEVEL_MODERATE":
+        return max(base_cost, 24.0)
+    if normalized_price == "PRICE_LEVEL_EXPENSIVE":
+        return max(base_cost, 45.0)
+    if normalized_price == "PRICE_LEVEL_VERY_EXPENSIVE":
+        return max(base_cost, 80.0)
+    return base_cost
+
+
+def _float_or_none(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _deduplicate_activities(activities: list[Activity]) -> list[Activity]:
@@ -297,28 +302,3 @@ def _deduplicate_activities(activities: list[Activity]) -> list[Activity]:
 def _normalize_name(name: str) -> str:
     ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"[^a-z0-9]+", " ", ascii_name.lower()).strip()
-
-
-def _search_places_raw(
-    lat: float,
-    lon: float,
-    categories: str = "tourism.sights,tourism.attraction,catering.restaurant",
-    radius: int = 5000,
-    limit: int = 20,
-) -> list[dict]:
-    api_key = os.getenv("GEOAPIFY_API_KEY")
-    if not api_key:
-        raise ValueError("GEOAPIFY_API_KEY fehlt in der .env-Datei.")
-    return _geoapify_places(lat=lat, lon=lon, categories=categories, radius_m=radius, limit=limit, api_key=api_key)
-
-
-if __name__ == "__main__":
-    places = _search_places_raw(
-        lat=41.3874,
-        lon=2.1686,
-        categories="tourism.sights,tourism.attraction,catering.restaurant",
-        radius=5000,
-        limit=10,
-    )
-    for place in places:
-        print(place)

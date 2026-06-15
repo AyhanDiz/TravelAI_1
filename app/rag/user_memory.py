@@ -23,7 +23,7 @@ def load_user_profile(user_id: str) -> UserProfile:
     if not path.exists():
         return UserProfile(user_id=user_id)
 
-    with path.open("r", encoding="utf-8") as file:
+    with path.open("r", encoding="utf-8-sig") as file:
         data = json.load(file)
     return _profile_from_dict(data, user_id)
 

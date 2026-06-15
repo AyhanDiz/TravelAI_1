@@ -53,17 +53,62 @@ Ohne `WEATHER_API_KEY` nutzt die App Fallback-Wetter, damit der Workflow weiter
 testbar bleibt. Mit Key liefert das Weather Tool pro Reisetag `rain_chance`,
 `is_rainy`, Temperatur und Wetterbeschreibung fuer Validation und Optimization.
 
-Geoapify Places:
+Google Places API New:
 
 ```powershell
-GEOAPIFY_API_KEY=dein_geoapify_key
+GOOGLE_PLACES_API_KEY=dein_google_places_key
+GOOGLE_PLACES_LANGUAGE=de
 ```
+
+Empfohlen fuer Google Cloud:
+
+1. In Google Cloud ein Projekt mit Billing verwenden.
+2. Unter Google Maps Platform die `Places API (New)` aktivieren.
+3. Einen API-Key erstellen und auf die Places API beschraenken.
+4. Den Key nur in `.env` speichern, nicht im Streamlit-Frontend hardcoden.
+
+Das Places Tool nutzt Google Places API New `Text Search (New)`:
+`POST https://places.googleapis.com/v1/places:searchText`.
+Ohne `GOOGLE_PLACES_API_KEY` nutzt die App lokale Fallback-Aktivitaeten, damit
+der Workflow weiter testbar bleibt. Alternativ kann der Google-Key auch als
+`GOOGLE_MAPS_API_KEY` gesetzt werden.
 
 Quick test:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\test_geoapify_places.py Barcelona "food,culture" 5
+.\.venv\Scripts\python.exe scripts\test_places.py Barcelona "food,culture,anime" 8
 ```
+
+Gmail Newsletter Import:
+
+1. In Google Cloud ein Projekt erstellen oder auswaehlen.
+2. Gmail API aktivieren.
+3. OAuth Consent Screen konfigurieren und fuer lokale Tests den eigenen Google-Account als Testnutzer eintragen.
+4. OAuth Client vom Typ `Desktop app` erstellen.
+5. Die heruntergeladene Client-Datei lokal als `data/gmail_credentials.json` ablegen.
+6. Abhaengigkeiten installieren:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Optionale `.env`-Variablen:
+
+```powershell
+GMAIL_CREDENTIALS_FILE=data/gmail_credentials.json
+GMAIL_TOKEN_DIR=data/gmail_tokens
+GMAIL_LABEL_IDS=CATEGORY_PROMOTIONS,CATEGORY_UPDATES,CATEGORY_FORUMS
+GMAIL_OAUTH_PORT=0
+```
+
+In der Streamlit-App kann unter `Gmail Newsletter` die lokale OAuth-Anmeldung
+gestartet werden. Die App liest standardmaessig nur Gmail-Newsletter-Signale
+aus Promotions/Updates/Forums, Betreffzeilen, Sender-Metadaten, Labels und
+Snippets. Vollstaendige Mail-Bodys werden nicht gespeichert.
+
+Hinweis: Gmail `gmail.readonly` ist ein Google Restricted Scope. Fuer ein
+oeffentliches Produkt koennen OAuth-Verifikation und zusaetzliche
+Security-Anforderungen noetig sein. Fuer den lokalen MVP ist der Flow geeignet.
 
 ## MVP Workflow
 

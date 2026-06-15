@@ -7,7 +7,11 @@ from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
-from openai import OpenAI
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env", override=True)
@@ -30,6 +34,11 @@ def demo_fallback_enabled() -> bool:
 
 
 def get_openai_client() -> OpenAI:
+    if OpenAI is None:
+        raise MissingOpenAIKeyError(
+            "openai>=1.82.0 is required when AI_PROVIDER=openai. "
+            "Run `pip install -r requirements.txt` in the project environment."
+        )
     if not os.getenv("OPENAI_API_KEY"):
         raise MissingOpenAIKeyError(
             "OPENAI_API_KEY is required when AI_PROVIDER=openai. "
